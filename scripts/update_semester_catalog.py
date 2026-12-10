@@ -11,7 +11,8 @@ import json
 from pathlib import Path
 import re
 
-from update_catalogs import MIT_URL, fetch, get_mit, to_24
+from update_catalogs import MIT_URL, fetch, get_mit, number, recommended_preparation, to_24
+import mit_subject_listing
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,6 +70,42 @@ def parse_wellesley_csv(raw: bytes, semester_code: str) -> list[dict]:
     return courses
 
 
+def get_mit_from_listing(season: str, expected_term: str, fireroad_raw: bytes | None) -> list[dict]:
+    """Spring 2027 times from the Registrar's listing, plus FireRoad ratings/workload."""
+    subjects = mit_subject_listing.scheduled_for(
+        mit_subject_listing.crawl(lambda url: fetch(url, insecure=True), expected_term), season
+    )
+    if len(subjects) < 500:
+        raise RuntimeError(f"Only {len(subjects)} scheduled MIT subjects found; the listing may be incomplete")
+
+    ratings = {}
+    if fireroad_raw:
+        for row in json.loads(fireroad_raw):
+            ratings[row.get("subject_id")] = row
+    courses = []
+    for subject in subjects:
+        row = ratings.get(subject["code"], {})
+        rating = number(row.get("rating"))
+        hours_in, hours_out = number(row.get("in_class_hours")), number(row.get("out_of_class_hours"))
+        courses.append({
+            "code": subject["code"],
+            "title": subject["title"],
+            "level": subject["level"],
+            "description": subject["description"],
+            "groups": subject["groups"],
+            "url": subject["url"],
+            "terms": subject["terms"],
+            "rating": round(rating, 2) if rating else None,
+            "hours": round(hours_in + hours_out, 2) if hours_in or hours_out else None,
+            "inClassHours": round(hours_in, 2) if hours_in else None,
+            "outOfClassHours": round(hours_out, 2) if hours_out else None,
+            "prerequisites": subject["prerequisites"],
+            "corequisites": subject["corequisites"],
+            "recommendedPreparation": recommended_preparation(subject["description"]),
+        })
+    return courses
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--id", default="2027-spring")
@@ -76,7 +113,13 @@ def main() -> None:
     parser.add_argument("--semester-code", default="202702")
     parser.add_argument("--mit-season", choices=("fall", "spring"), default="spring")
     parser.add_argument("--wellesley-file", type=Path)
-    parser.add_argument("--mit-file", type=Path)
+    parser.add_argument("--mit-file", type=Path, help="FireRoad JSON (ratings, and times when --mit-source fireroad)")
+    parser.add_argument(
+        "--mit-source",
+        choices=("listing", "fireroad"),
+        default="listing",
+        help="listing = official MIT Subject Listing & Schedule for this term (default)",
+    )
     parser.add_argument("--output", type=Path, default=ROOT / "data" / "spring-2027.js")
     args = parser.parse_args()
     existing = load_existing(args.output)
@@ -96,9 +139,19 @@ def main() -> None:
             f"Wellesley refresh unavailable; keeping {len(wellesley)} verified sections: {error}"
         )
 
+    mit_source = mit_subject_listing.LISTING_INDEX if args.mit_source == "listing" else MIT_URL
     try:
-        mit_raw = args.mit_file.read_bytes() if args.mit_file else fetch(MIT_URL, insecure=True)
-        mit = get_mit(mit_raw, args.mit_season)
+        try:
+            mit_raw = args.mit_file.read_bytes() if args.mit_file else fetch(MIT_URL, insecure=True)
+        except Exception as error:
+            if args.mit_source == "fireroad":
+                raise
+            mit_raw = None
+            print(f"FireRoad unavailable; MIT ratings will be blank: {error}")
+        if args.mit_source == "listing":
+            mit = get_mit_from_listing(args.mit_season, args.term, mit_raw)
+        else:
+            mit = get_mit(mit_raw, args.mit_season)
     except Exception as error:
         mit = existing.get("mit", [])
         print(f"MIT refresh unavailable; keeping {len(mit)} verified subjects: {error}")
@@ -113,7 +166,7 @@ def main() -> None:
             "updated": updated,
             "sources": {
                 "wellesley": WELLESLEY_EXPORT_URL.format(semester_code=args.semester_code),
-                "mit": MIT_URL,
+                "mit": mit_source,
             },
         },
         "wellesley": wellesley,
